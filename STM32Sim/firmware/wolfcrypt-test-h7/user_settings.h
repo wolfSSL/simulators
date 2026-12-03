@@ -38,6 +38,11 @@
 #define NO_DES
 #define NO_DES3
 
+/* -------------------------  AES  ------------------------------------------ */
+/* AES-GCM on the CRYP. stm32-sim models the init, header, payload and
+ * final phases, including NPBLB for a partial last payload block. */
+#define HAVE_AESGCM
+
 /* -------------------------  RNG Configuration  ---------------------------- */
 #define WOLFSSL_STM32_RNG_NOLIB
 #define NO_DEV_RANDOM

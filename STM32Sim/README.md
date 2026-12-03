@@ -73,6 +73,17 @@ silicon does: the GCM/CCM mode bits and the HASH SHA-224/256 ALGO bit
 are reserved and dropped, so firmware that tries to use them gets the
 wrong answer rather than a silently working model.
 
+AES-GCM on the H7 and MP135 CRYP and the U5 AES follows the register
+sequences of the vendor HAL: the CRYP clears CRYPEN by itself at the end
+of the init phase, the AES raises CCF after the init phase and after
+each header block, the IV registers hold the initial counter block
+(IV || 0x00000002, as `pInitVect` is loaded), CR.NPBLB keeps the
+padding of a partial last payload block out of GHASH, and the tag is
+computed over the length block software writes in the final phase. The
+H753 reports silicon revision V, so its HAL takes the NPBLB path rather
+than the revision Y work-around. The wolfCrypt test firmware for all
+three parts builds with `HAVE_AESGCM`.
+
 The MP135 is bare-metal Cortex-A7 with no internal flash. The firmware
 links at the DDR base (0xC0000000); the simulator maps DDR as plain
 RAM and the ELF loader writes segments straight there, so no DDR_Init

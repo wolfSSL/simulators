@@ -21,15 +21,25 @@
 
 //! AES-GCM phase machine for the STM32 CRYP peripheral.
 //!
-//! The H7 (and U5) CRYP block processes GCM in four phases driven by
-//! CR.GCM_CCMPH:
-//!   00 INIT    - hardware computes E_K(J0) and primes GHASH
+//! The H7/MP13 CRYP and the U5 AES process GCM in four phases driven by
+//! CR.GCM_CCMPH / CR.GCMPH:
+//!   00 INIT    - hardware computes H = E_K(0) and E_K(J0)
 //!   01 HEADER  - software pushes AAD blocks into DIN; updates GHASH
 //!   10 PAYLOAD - software pushes plain/cipher into DIN, drains DOUT
 //!   11 FINAL   - software pushes a 16-byte length block; reads tag
 //!
 //! Per STM32 H7 RM0433 §35.4.6. We mirror that contract in Rust so
 //! the same firmware register sequence yields the same tag.
+//!
+//! As on silicon, the IV registers hold the initial counter block of
+//! the payload (for a 96-bit IV, IV || 0x00000002): the HAL loads
+//! `pInitVect` into them unchanged and wolfSSL passes J0 + 1. The
+//! tag mask E_K(J0) uses the counter one below that. A trailing
+//! partial payload block is zero padded by software and its padding
+//! length written to CR.NPBLB, which keeps the padding bytes out of
+//! GHASH. The tag covers whatever length block software writes in the
+//! final phase, which is how the hardware learns the AAD and payload
+//! lengths in bytes.
 
 use super::{CrypEngine, Direction};
 
@@ -62,8 +72,6 @@ pub struct GcmSession {
     pub tag_mask: [u8; 16],
     pub counter: [u8; 16],
     pub y: [u8; 16],
-    pub aad_bits: u64,
-    pub text_bits: u64,
 }
 
 impl Default for GcmSession {
@@ -75,45 +83,49 @@ impl Default for GcmSession {
             tag_mask: [0; 16],
             counter: [0; 16],
             y: [0; 16],
-            aad_bits: 0,
-            text_bits: 0,
         }
     }
 }
 
 impl GcmSession {
     /// Hardware INIT phase: compute H = E_K(0) and tag_mask = E_K(J0).
-    /// Caller has already loaded engine.iv with J0 (12-byte IV ||
-    /// 0x00000001 for the standard 96-bit-IV path).
+    /// Caller has already loaded engine.iv from the IV registers, which
+    /// hold the initial counter block J0 + 1 (12-byte IV || 0x00000002
+    /// for the standard 96-bit-IV path).
     pub fn init(&mut self, engine: &CrypEngine) {
         self.phase = GcmPhase::Init;
         self.y = [0; 16];
-        self.aad_bits = 0;
-        self.text_bits = 0;
 
         let mut zero = [0u8; 16];
         engine.aes_encrypt_external(&mut zero);
         self.h = zero;
 
+        self.counter = engine.iv;
         self.j0 = engine.iv;
+        ctr32_dec(&mut self.j0);
 
         let mut t = self.j0;
         engine.aes_encrypt_external(&mut t);
         self.tag_mask = t;
-
-        self.counter = self.j0;
-        ctr32_inc(&mut self.counter);
     }
 
-    /// Header phase: ingest one 16-byte AAD block.
+    /// Header phase: ingest one 16-byte AAD block. Software zero pads
+    /// a trailing partial block, which GHASH needs anyway.
     pub fn ingest_aad(&mut self, block: &[u8; 16]) {
         ghash_update(&mut self.y, block, &self.h);
-        self.aad_bits = self.aad_bits.wrapping_add(128);
     }
 
-    /// Payload phase: encrypt or decrypt one 16-byte block. Returns
-    /// the block to stage for DOUT.
-    pub fn process_payload(&mut self, dir: Direction, engine: &CrypEngine, block: &[u8; 16]) -> [u8; 16] {
+    /// Payload phase: encrypt or decrypt one 16-byte block. `npblb`
+    /// is CR.NPBLB, the number of padding bytes at the end of a final
+    /// partial block; they are left out of GHASH. Returns the block to
+    /// stage for DOUT.
+    pub fn process_payload(
+        &mut self,
+        dir: Direction,
+        engine: &CrypEngine,
+        block: &[u8; 16],
+        npblb: usize,
+    ) -> [u8; 16] {
         let mut keystream = self.counter;
         engine.aes_encrypt_external(&mut keystream);
         ctr32_inc(&mut self.counter);
@@ -122,29 +134,36 @@ impl GcmSession {
         for i in 0..16 {
             out[i] = block[i] ^ keystream[i];
         }
-        let ct_block = match dir {
+        let mut ct_block = match dir {
             Direction::Encrypt => out,
             Direction::Decrypt => *block,
         };
+        for b in ct_block.iter_mut().skip(16 - npblb.min(16)) {
+            *b = 0;
+        }
         ghash_update(&mut self.y, &ct_block, &self.h);
-        self.text_bits = self.text_bits.wrapping_add(128);
         out
     }
 
-    /// Final phase: software writes a length block to DIN. We ignore
-    /// it (we tracked lengths ourselves via the AAD/payload counters)
-    /// and emit the tag = (Y XOR (lenA||lenC)) * H XOR E_K(J0).
-    pub fn finalise(&mut self) -> [u8; 16] {
-        let mut len_block = [0u8; 16];
-        len_block[0..8].copy_from_slice(&self.aad_bits.to_be_bytes());
-        len_block[8..16].copy_from_slice(&self.text_bits.to_be_bytes());
-        ghash_update(&mut self.y, &len_block, &self.h);
+    /// Final phase: GHASH the length block software wrote to DIN
+    /// (len(A) || len(C) in bits, big endian) and emit the tag =
+    /// GHASH XOR E_K(J0).
+    pub fn finalise(&mut self, len_block: &[u8; 16]) -> [u8; 16] {
+        ghash_update(&mut self.y, len_block, &self.h);
         let mut tag = self.y;
         for i in 0..16 {
             tag[i] ^= self.tag_mask[i];
         }
         tag
     }
+}
+
+/// 32-bit big-endian decrement of the trailing counter word: J0 from
+/// the initial counter block in the IV registers.
+fn ctr32_dec(counter: &mut [u8; 16]) {
+    let mut c = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
+    c = c.wrapping_sub(1);
+    counter[12..16].copy_from_slice(&c.to_be_bytes());
 }
 
 /// 32-bit big-endian increment of the trailing counter word, as used

@@ -78,9 +78,13 @@ const CR_CHMOD_HI: u32 = 1 << 16;
 const CR_GCMPH_SHIFT: u32 = 13;
 const CR_GCMPH_MASK: u32 = 0x3 << CR_GCMPH_SHIFT;
 const CR_KEYSIZE_256: u32 = 1 << 18;
+/// NPBLB, bits[23:20]: padding bytes in the last GCM payload block.
+const CR_NPBLB_SHIFT: u32 = 20;
+const CR_NPBLB_MASK: u32 = 0xF << CR_NPBLB_SHIFT;
 
 const SR_CCF: u32 = 1 << 0;
 const ISR_CCF: u32 = 1 << 0;
+const ICR_CCF: u32 = 1 << 0;
 
 pub struct CrypV2 {
     cr: u32,
@@ -101,6 +105,11 @@ pub struct CrypV2 {
     /// (decrypt) before any DIN/DOUT traffic. We just signal CCF as
     /// soon as the engine enables in this mode.
     key_derivation_active: bool,
+    /// CCF raised by a GCM step that produces no output: the init
+    /// phase and each header block. The HAL waits for CCF after each
+    /// of them and clears it through ICR. Steps that stage output
+    /// raise CCF through the output FIFO instead.
+    ccf_latched: bool,
 }
 
 impl Default for CrypV2 {
@@ -123,6 +132,7 @@ impl CrypV2 {
             gcm_in_buf: [0; 16],
             gcm_in_len: 0,
             key_derivation_active: false,
+            ccf_latched: false,
         }
     }
 
@@ -152,12 +162,14 @@ impl CrypV2 {
         } else if was_enabled && !now_enabled {
             self.engine.enabled = false;
             self.key_derivation_active = false;
+            self.ccf_latched = false;
         } else if now_enabled && self.engine.mode == AesMode::Gcm && !alg_bits_changed {
             // GCM phase-only transition: keep the existing fast path
             // that updates the GCM session without reloading the key.
             let phase = self.gcm_phase();
             if phase == GcmPhase::Init {
                 self.gcm.init(&self.engine);
+                self.ccf_latched = true;
             } else {
                 self.gcm.phase = phase;
             }
@@ -225,6 +237,7 @@ impl CrypV2 {
             let phase = self.gcm_phase();
             if phase == GcmPhase::Init {
                 self.gcm.init(&self.engine);
+                self.ccf_latched = true;
             } else {
                 self.gcm.phase = phase;
             }
@@ -268,9 +281,15 @@ impl CrypV2 {
         out
     }
 
+    fn ccf(&self) -> bool {
+        self.ccf_latched
+            || !self.engine.output_empty()
+            || (self.engine.enabled && self.key_derivation_active)
+    }
+
     fn compute_sr(&self) -> u32 {
         let mut sr = 0;
-        if !self.engine.output_empty() || (self.engine.enabled && self.key_derivation_active) {
+        if self.ccf() {
             sr |= SR_CCF;
         }
         sr
@@ -282,7 +301,7 @@ impl CrypV2 {
         // asserted while a key-derivation phase is active so
         // CRYP_WaitOnCCFlag completes.
         let mut isr = 0;
-        if !self.engine.output_empty() || (self.engine.enabled && self.key_derivation_active) {
+        if self.ccf() {
             isr |= ISR_CCF;
         }
         isr
@@ -292,8 +311,14 @@ impl CrypV2 {
         if !self.engine.enabled || self.engine.mode != AesMode::Gcm {
             return;
         }
-        let swapped = self.engine.datatype.swap(value);
-        let bytes = swapped.to_be_bytes();
+        // The final phase length block is not subject to DATATYPE: the
+        // HAL writes it unswapped whatever the data type.
+        let word = if self.gcm.phase == GcmPhase::Final {
+            value
+        } else {
+            self.engine.datatype.swap(value)
+        };
+        let bytes = word.to_be_bytes();
         for b in bytes {
             self.gcm_in_buf[self.gcm_in_len] = b;
             self.gcm_in_len += 1;
@@ -306,15 +331,19 @@ impl CrypV2 {
         self.gcm_in_len = 0;
         match self.gcm.phase {
             GcmPhase::Init => {}
-            GcmPhase::Header => self.gcm.ingest_aad(&block),
+            GcmPhase::Header => {
+                self.gcm.ingest_aad(&block);
+                self.ccf_latched = true;
+            }
             GcmPhase::Payload => {
+                let npblb = ((self.cr & CR_NPBLB_MASK) >> CR_NPBLB_SHIFT) as usize;
                 let out =
                     self.gcm
-                        .process_payload(self.engine.direction, &self.engine, &block);
+                        .process_payload(self.engine.direction, &self.engine, &block, npblb);
                 self.engine.stage_output(&out);
             }
             GcmPhase::Final => {
-                let tag = self.gcm.finalise();
+                let tag = self.gcm.finalise(&block);
                 self.engine.stage_output(&tag);
             }
         }
@@ -400,7 +429,12 @@ impl Peripheral for CrypV2 {
                 }
             }
             IER => self.ier = value,
-            ICR => self.isr &= !value,
+            ICR => {
+                self.isr &= !value;
+                if value & ICR_CCF != 0 {
+                    self.ccf_latched = false;
+                }
+            }
             o if (SUSP_BASE..=SUSP_END).contains(&o) => {
                 // SUSPxR is opaque "context save" scratch; accept and
                 // ignore.
@@ -571,11 +605,11 @@ mod tests {
         for off in [0x10, 0x14, 0x18, 0x1C] {
             write_word(&mut p, off, 0);
         }
-        // J0 (IV with counter padding) per HAL convention: 96-bit zero
-        // IV plus counter 0x00000001 in the low 32 bits, written
+        // Initial counter block J0 + 1 per HAL convention: 96-bit zero
+        // IV plus counter 0x00000002 in the low 32 bits, written
         // pInitVect[0] -> IVR3, pInitVect[3] -> IVR0. The counter
-        // word is the LSB of J0, so it lives in IVR0.
-        write_word(&mut p, 0x20, 0x00000001); // IVR0 = counter
+        // word is the LSB of the block, so it lives in IVR0.
+        write_word(&mut p, 0x20, 0x00000002); // IVR0 = counter
         write_word(&mut p, 0x24, 0);
         write_word(&mut p, 0x28, 0);
         write_word(&mut p, 0x2C, 0);
@@ -600,5 +634,165 @@ mod tests {
         write_word(&mut p, 0x08, 0x00000080);
         let t = (0..4).map(|_| read_word(&mut p, 0x0C)).collect::<Vec<_>>();
         assert_eq!(t, vec![0xab6e47d4, 0x2cec13bd, 0xf53a67b2, 0x1257bddf]);
+    }
+
+    /// The GCM init phase and each header block raise CCF without
+    /// staging any output; HAL_CRYP waits for CCF after each of them
+    /// and clears it through ICR.
+    #[test]
+    fn gcm_init_and_header_raise_ccf() {
+        let mut p = CrypV2::new();
+        let base = (0b011 << CR_CHMOD_LOW_SHIFT) | CR_EN;
+        write_word(&mut p, 0x00, base);
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, ISR_CCF);
+        write_word(&mut p, 0x308, ICR_CCF);
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, 0);
+
+        write_word(&mut p, 0x00, base | (1 << CR_GCMPH_SHIFT));
+        for _ in 0..3 {
+            write_word(&mut p, 0x08, 0);
+        }
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, 0);
+        write_word(&mut p, 0x08, 0);
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, ISR_CCF);
+        assert_eq!(read_word(&mut p, 0x04) & SR_CCF, SR_CCF);
+        write_word(&mut p, 0x308, ICR_CCF);
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, 0);
+    }
+
+    /// Drive one GCM operation through the v2 registers the way the U5
+    /// HAL_CRYP does: byte swapped data, CCF handshakes, a zero padded
+    /// last header block, NPBLB for a partial last payload block when
+    /// encrypting and an unswapped length block. Returns (output, tag).
+    fn gcm_v2_hal_sequence(
+        key: &[u8; 16],
+        iv: &[u8; 12],
+        aad: &[u8],
+        input: &[u8],
+        decrypt: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut p = CrypV2::new();
+        for (i, c) in key.chunks(4).enumerate() {
+            write_word(
+                &mut p,
+                0x1C - 4 * i as u32,
+                u32::from_be_bytes(c.try_into().unwrap()),
+            );
+        }
+        let mut icb = [0u8; 16];
+        icb[..12].copy_from_slice(iv);
+        icb[15] = 2;
+        for (i, c) in icb.chunks(4).enumerate() {
+            write_word(
+                &mut p,
+                0x2C - 4 * i as u32,
+                u32::from_be_bytes(c.try_into().unwrap()),
+            );
+        }
+        let le_words = |b: &[u8]| -> Vec<u32> {
+            let mut blk = [0u8; 16];
+            blk[..b.len()].copy_from_slice(b);
+            blk.chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let wait_ccf = |p: &mut CrypV2| {
+            assert_eq!(read_word(p, 0x304) & ISR_CCF, ISR_CCF, "CCF");
+            write_word(p, 0x308, ICR_CCF);
+        };
+        let mode = if decrypt { 0b10 << CR_MODE_SHIFT } else { 0 };
+        let base = (0b011 << CR_CHMOD_LOW_SHIFT) | (0b10 << CR_DATATYPE_SHIFT) | mode | CR_EN;
+
+        write_word(&mut p, 0x00, base);
+        wait_ccf(&mut p);
+
+        if !aad.is_empty() {
+            write_word(&mut p, 0x00, base | (1 << CR_GCMPH_SHIFT));
+            for blk in aad.chunks(16) {
+                for w in le_words(blk) {
+                    write_word(&mut p, 0x08, w);
+                }
+                wait_ccf(&mut p);
+            }
+        }
+
+        let payload = base | (2 << CR_GCMPH_SHIFT);
+        write_word(&mut p, 0x00, payload);
+        let mut out = Vec::new();
+        for blk in input.chunks(16) {
+            if blk.len() < 16 && !decrypt {
+                let npblb = (16 - blk.len()) as u32;
+                write_word(&mut p, 0x00, payload | (npblb << CR_NPBLB_SHIFT));
+            }
+            for w in le_words(blk) {
+                write_word(&mut p, 0x08, w);
+            }
+            wait_ccf(&mut p);
+            let bytes: Vec<u8> = (0..4)
+                .flat_map(|_| read_word(&mut p, 0x0C).to_le_bytes())
+                .collect();
+            out.extend_from_slice(&bytes[..blk.len()]);
+        }
+
+        write_word(&mut p, 0x00, base | (3 << CR_GCMPH_SHIFT));
+        let aad_bits = (aad.len() * 8) as u32;
+        let text_bits = (input.len() * 8) as u32;
+        for w in [0, aad_bits, 0, text_bits] {
+            write_word(&mut p, 0x08, w);
+        }
+        assert_eq!(read_word(&mut p, 0x304) & ISR_CCF, ISR_CCF, "CCF");
+        let tag: Vec<u8> = (0..4)
+            .flat_map(|_| read_word(&mut p, 0x0C).to_le_bytes())
+            .collect();
+        write_word(&mut p, 0x308, ICR_CCF);
+        write_word(&mut p, 0x00, 0);
+        (out, tag)
+    }
+
+    /// GCM with AAD and payload lengths that are not multiples of the
+    /// block size, encrypt and decrypt, against the aes-gcm crate.
+    #[test]
+    fn aes128_gcm_partial_blocks_match_aes_gcm_crate() {
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        use aes_gcm::{Aes128Gcm, Key, Nonce};
+        let key: [u8; 16] = core::array::from_fn(|i| (i * 17 + 3) as u8);
+        let iv: [u8; 12] = core::array::from_fn(|i| (0xc0 + i) as u8);
+        let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&key));
+        for (aad_len, len) in [
+            (0, 1),
+            (13, 20),
+            (16, 15),
+            (20, 33),
+            (5, 60),
+            (0, 0),
+            (13, 0),
+        ] {
+            let aad: Vec<u8> = (0..aad_len).map(|i| (0xa0 + i) as u8).collect();
+            let pt: Vec<u8> = (0..len).map(|i| (0x30 + i) as u8).collect();
+            let mut ct = pt.clone();
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut ct)
+                .unwrap();
+
+            let (out, got) = gcm_v2_hal_sequence(&key, &iv, &aad, &pt, false);
+            assert_eq!(out, ct, "ciphertext aad {} len {}", aad_len, len);
+            assert_eq!(
+                got,
+                tag.as_slice(),
+                "encrypt tag aad {} len {}",
+                aad_len,
+                len
+            );
+
+            let (out, got) = gcm_v2_hal_sequence(&key, &iv, &aad, &ct, true);
+            assert_eq!(out, pt, "plaintext aad {} len {}", aad_len, len);
+            assert_eq!(
+                got,
+                tag.as_slice(),
+                "decrypt tag aad {} len {}",
+                aad_len,
+                len
+            );
+        }
     }
 }

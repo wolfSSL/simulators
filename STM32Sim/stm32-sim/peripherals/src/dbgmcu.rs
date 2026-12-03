@@ -41,13 +41,16 @@ pub struct Dbgmcu {
 }
 
 impl Dbgmcu {
-    /// STM32H753: DEV_ID = 0x450, REV_ID = 0x1003 ("rev V"). The
-    /// specific REV_ID rarely matters for HAL gating, but we pick a
-    /// value HAL recognises as a real chip rev.
+    /// STM32H753: DEV_ID = 0x450, REV_ID = 0x2003 (rev V, the current
+    /// production silicon). HAL_CRYP checks for rev B or later
+    /// (REV_ID >= 0x2000) before it uses CR.NPBLB for a partial last
+    /// GCM block and writes the final phase length block unswapped;
+    /// on rev Y (0x1003) it falls back to a software work-around the
+    /// model does not cover.
     pub fn h7() -> Self {
         Self {
             name: "dbgmcu",
-            idcode: (0x1003 << 16) | 0x450,
+            idcode: (0x2003 << 16) | 0x450,
             regs: [0; 256],
         }
     }

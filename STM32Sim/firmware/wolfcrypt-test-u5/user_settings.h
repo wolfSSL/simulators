@@ -37,6 +37,10 @@
 #define NO_DES
 #define NO_DES3
 
+/* AES-GCM on the AES peripheral. stm32-sim models the init, header, payload and
+ * final phases, including NPBLB for a partial last payload block. */
+#define HAVE_AESGCM
+
 /* RNG via HAL */
 #define WOLFSSL_STM32_RNG_NOLIB
 #define NO_DEV_RANDOM
